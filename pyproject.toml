@@ -1,0 +1,13 @@
+[project]
+name = "net-command-server"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "mcp[cli,fastmcp]>=1.15.0",
+    "paramiko>=4.0.0",
+    "pydantic>=2.11.9",
+    "python-dotenv>=1.1.1",
+    "telnetlib3>=2.0.8",
+]
