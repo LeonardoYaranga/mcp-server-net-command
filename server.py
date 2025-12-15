@@ -7,8 +7,10 @@ import paramiko
 import asyncio
 import logging
 import traceback
-
-
+import pexpect
+from typing import List, Optional
+import time
+import re
 
 # Cargar variables de entorno
 load_dotenv()
@@ -38,13 +40,25 @@ class SSHCommandParams(BaseModel):
 
 class TelnetCommandParams(BaseModel):
     """Parámetros para ejecutar comandos Telnet en cualquier dispositivo"""
-    ip: str = Field(default=EVE_IP, description="Dirección IP del dispositivo (por defecto: EVE_IP de .env)")
-    port: int = Field(..., description="Puerto Telnet (requerido, e.g., 32769 para dispositivos en EVE-NG)")
-    commands: list[str] | None = Field(default=None, description="Lista de comandos a ejecutar, incluyendo contraseñas si es necesario (opcional; si no se proporciona, solo verifica la conexión)")
-    timeout: int = Field(default=3, description="Timeout en segundos para operaciones de lectura/escritura")
-    connect_timeout: int = Field(default=5, description="Timeout en segundos para establecer la conexión")
-    passwords: dict[str, str] | None = Field(default=None, description="Diccionario con contraseñas, e.g., {'console': 'cisco123', 'enable': 'cisco'} (opcional)")
+    ip: str = Field(default="192.168.56.101", description="Dirección IP del dispositivo (por defecto: EVE_IP de .env)")
+    port: int = Field(..., description="Puerto Telnet (requerido, e.g., 32771 para dispositivos en EVE-NG)")
+    commands: Optional[List[str]] = Field(default=None, description="Lista de comandos a ejecutar (opcional; si no se proporciona, solo verifica la conexión)")
+    timeout: int = Field(default=25, description="Timeout en segundos para operaciones de lectura/escritura")
+    connect_timeout: int = Field(default=25, description="Timeout en segundos para establecer la conexión")
+    response_read_timeout: int = Field(default=10, description="Tiempo total en segundos para leer la respuesta de cada comando (ajustable para salidas largas)")
     
+    # NUEVOS PARÁMETROS PARA FLEXIBILIDAD
+    initial_wait_timeout: int = Field(default=15, description="Tiempo de espera inicial para detectar el estado del router (5-70 segundos)")
+    router_ready_timeout: int = Field(default=45, description="Tiempo máximo para que router lento esté listo (para routers que se inician)")
+    adaptive_detection: bool = Field(default=True, description="Detectar automáticamente el estado actual del router")
+    inter_command_delay: float = Field(default=1.0, description="Pausa en segundos entre comandos para evitar mezclas")
+    
+    # PATRONES PERSONALIZABLES POR EL LLM
+    device_type: str = Field(default="auto", description="Tipo de dispositivo: 'auto' (detectar automáticamente), 'cisco_router', 'vpcs', 'linux', o 'custom'")
+    custom_prompt_patterns: Optional[List[str]] = Field(default=None, description="Patrones de prompt personalizados en formato regex. Ej: ['VPCS>', 'PC\\d+>', 'ubuntu@.*:.*\\$']. Solo se usa si device_type='custom'")
+    prompt_end_indicator: str = Field(default="#>$", description="Caracteres que indican final de prompt. Por defecto '#>$' para routers Cisco. Use '>' para VPCS, '$#>' para Linux")
+
+
 class EveNG(BaseModel):
     """Modelo para una máquina virtual en EVE-NG"""
     ip: str = Field(default=EVE_IP, description="Dirección IP de la VM de EVE-NG (por defecto: EVE_IP de .env)")
@@ -112,160 +126,304 @@ def execute_ssh_command(parameters: SSHCommandParams) -> dict:
             "error": f"Error en conexión/comando SSH: {str(e)}"
         }
 
+
 @mcp.tool(title="Ejecutar Comando Telnet")
 async def execute_telnet_command(parameters: TelnetCommandParams) -> dict:
-    """Ejecuta comandos Telnet en un dispositivo remoto (EVE-NG node, router, etc.) o verifica conexión si no hay comandos.
+    """Ejecuta comandos Telnet en cualquier dispositivo usando pexpect con patrones de prompt configurables."""
+    ip = parameters.ip
+    port = parameters.port
+    commands: List[str] = parameters.commands or []
 
-    Permite conectar a cualquier dispositivo vía Telnet. Si 'commands' es None, solo verifica si se puede establecer la conexión.
-    Útil para dispositivos como vIOS en EVE-NG (e.g., telnet 192.168.56.101 32769).
-    """
-    logger.debug(f"Iniciando conexión Telnet a {parameters.ip}:{parameters.port}")
-    try:
-        # Conectar con timeout
-        reader, writer = await asyncio.wait_for(
-            telnetlib3.open_connection(parameters.ip, parameters.port),
-            timeout=parameters.connect_timeout
-        )
-        logger.debug("Conexión establecida")
-        
-        # Esperar un momento para asegurar que la negociación Telnet esté completa
-        await asyncio.sleep(1.5)  # Reducido a 1.5s
-        
-        # Enviar \r\n inicial para activar el banner
+    def run_pexpect():
+        child = None
         try:
-            writer.write("\r\n")
-            logger.debug("Enviado \\r\\n inicial")
-        except Exception as e:
-            logger.error(f"Error al enviar \\r\\n inicial: {str(e)}\nTraceback: {traceback.format_exc()}")
-            writer.close()
-            return {
-                "success": False,
-                "outputs": [],
-                "error": f"Error al enviar datos iniciales: {str(e)}"
-            }
-        
-        # Leer datos iniciales para consumir el banner o contraseña
-        try:
-            initial_data = await asyncio.wait_for(reader.read(1024), timeout=parameters.timeout)
-            if initial_data is None:
-                logger.debug("No se recibieron datos iniciales (None), continuando")
-                initial_data_str = ""
-            elif isinstance(initial_data, str):
-                logger.debug(f"Datos iniciales recibidos (str): {initial_data[:100]}...")
-                initial_data_str = initial_data.strip()
-            else:
-                logger.debug(f"Datos iniciales recibidos (bytes): {initial_data.decode('utf-8', errors='ignore')[:100]}...")
-                initial_data_str = initial_data.decode('utf-8', errors='ignore').strip()
+            logger.debug(f"Conectando a {ip}:{port}...")
+            child = pexpect.spawn(
+                f"telnet {ip} {port}",
+                encoding="utf-8",
+                timeout=30
+            )
+            child.logfile = open("debug_telnet_pexpect.log", "w")
+
+            # 1. Esperar conexión
+            child.expect(r"Escape character is '\^\]'.", timeout=15)
+            logger.debug("✅ Conexión Telnet establecida")
+
+            # 2. DETECCIÓN CON PATRONES CONFIGURABLES
+            device_name = "Device"  # Default
+            current_mode = "unknown"
+            all_data = ""
             
-            # Manejar contraseña de consola si se detecta
-            if parameters.passwords and 'console' in parameters.passwords and 'Password:' in initial_data_str:
-                logger.debug(f"Enviando contraseña de consola: {parameters.passwords['console']}")
-                writer.write(f"{parameters.passwords['console']}\r\n")
-                initial_data = await asyncio.wait_for(reader.read(1024), timeout=parameters.timeout)
-                initial_data_str = initial_data if isinstance(initial_data, str) else initial_data.decode('utf-8', errors='ignore').strip()
-                logger.debug(f"Respuesta tras contraseña de consola: {initial_data_str[:100]}...")
-        except asyncio.TimeoutError:
-            logger.debug("Timeout al leer datos iniciales, continuando")
-            initial_data_str = ""
-        except Exception as e:
-            logger.error(f"Error al leer datos iniciales: {str(e)}\nTraceback: {traceback.format_exc()}")
-            initial_data_str = ""
-        
-        if parameters.commands is None:
-            # Solo verificar conexión: intentar leer una línea
-            try:
-                initial_output = await asyncio.wait_for(reader.readline(), timeout=parameters.timeout)
-                if isinstance(initial_output, str):
-                    logger.debug(f"Salida de verificación (str): {initial_output[:100]}...")
-                    initial_output = initial_output.strip()
-                else:
-                    logger.debug(f"Salida de verificación (bytes): {initial_output.decode('utf-8', errors='ignore')[:100]}...")
-                    initial_output = initial_output.decode('utf-8', errors='ignore').strip()
-            except asyncio.TimeoutError:
-                initial_output = ""
-                logger.debug("Timeout en readline, asumiendo conexión exitosa")
-            writer.close()
-            return {
-                "success": True,
-                "output": initial_output if initial_output else "Conexión establecida",
-                "error": None,
-                "message": f"Conexión Telnet establecida exitosamente en {parameters.ip}:{parameters.port}"
-            }
-        
-        outputs = []
-        for cmd in parameters.commands or []:
-            if not isinstance(cmd, str) or not cmd.strip():
-                logger.warning(f"Comando no válido: {cmd}")
-                continue
+            # DEFINIR PATRONES SEGÚN EL TIPO DE DISPOSITIVO
+            def get_patterns(device_name, device_type, custom_patterns=None):
+                if device_type == "custom" and custom_patterns:
+                    # Usar patrones personalizados
+                    return [(pattern, "ready") for pattern in custom_patterns]
+                elif device_type == "vpcs":
+                    # Patrones para VPCS
+                    return [
+                        (r"VPCS>", "ready"),
+                        (f"{device_name}>", "ready") if device_name != "Device" else (r"PC\d+>", "ready")
+                    ]
+                elif device_type == "linux":
+                    # Patrones para Linux
+                    return [
+                        (r".*@.*:.*\$", "user"),
+                        (r".*@.*:.*#", "root"),
+                        (r"root@.*:.*#", "root")
+                    ]
+                elif device_type == "cisco_router":
+                    # Patrones para Cisco (original)
+                    return [
+                        (f"{device_name}\\(config[^)]*\\)#", "config"),
+                        (f"{device_name}#", "privileged"),
+                        (f"{device_name}>", "user"),
+                        (r"Router\(config[^)]*\)#", "config"),
+                        (r"Router#", "privileged"),
+                        (r"Router>", "user")
+                    ]
+                else:  # device_type == "auto"
+                    # Auto-detección: combinar todos los patrones
+                    return [
+                        # Cisco Router patterns
+                        (f"{device_name}\\(config[^)]*\\)#", "config"),
+                        (f"{device_name}#", "privileged"), 
+                        (f"{device_name}>", "user"),
+                        (r"Router\(config[^)]*\)#", "config"),
+                        (r"Router#", "privileged"),
+                        (r"Router>", "user"),
+                        # VPCS patterns
+                        (r"VPCS>", "ready"),
+                        (r"PC\d+>", "ready"),
+                        # Linux patterns
+                        (r".*@.*:.*\$", "user"),
+                        (r".*@.*:.*#", "root")
+                    ]
             
-            logger.debug(f"Enviando comando: {cmd}")
-            try:
-                writer.write(f"{cmd}\r\n")
-            except Exception as e:
-                logger.error(f"Error al enviar comando {cmd}: {str(e)}\nTraceback: {traceback.format_exc()}")
-                writer.close()
+            logger.debug(f"🔍 Detectando dispositivo tipo: {parameters.device_type}")
+            
+            # PRIMERA FASE: Lectura inicial
+            start_time = time.time()
+            initial_timeout = min(5, parameters.initial_wait_timeout)
+            
+            while time.time() - start_time < initial_timeout:
+                try:
+                    chunk = child.read_nonblocking(size=2048, timeout=1)
+                    if chunk:
+                        all_data += chunk
+                        logger.debug(f"📥 Inicial: {repr(chunk)}")
+                        
+                        # Detectar nombre del dispositivo del título ANSI
+                        title_match = re.search(r"\x1b]0;([A-Za-z0-9\-_]+)\x07", all_data)
+                        if title_match:
+                            device_name = title_match.group(1)
+                            logger.debug(f"🎯 Dispositivo: {device_name}")
+                        
+                        # Buscar prompts inmediatos
+                        patterns = get_patterns(device_name, parameters.device_type, parameters.custom_prompt_patterns)
+                        for pattern, mode in patterns:
+                            if re.search(pattern + r"\s*$", all_data, re.MULTILINE):
+                                current_mode = mode
+                                logger.debug(f"✅ Prompt inmediato: {pattern} -> {mode}")
+                                break
+                        
+                        if current_mode != "unknown":
+                            break
+                            
+                        # Manejar diálogo inicial de Cisco
+                        if "Would you like to enter" in chunk:
+                            logger.debug("❓ Diálogo Cisco inicial, enviando 'no'")
+                            child.sendline("no")
+                            time.sleep(2)
+                            
+                except pexpect.TIMEOUT:
+                    continue
+                except Exception as e:
+                    logger.debug(f"Error en lectura inicial: {e}")
+                    break
+
+            # SEGUNDA FASE: Activación si es necesario
+            if current_mode == "unknown":
+                logger.debug(f"⏳ Dispositivo {device_name} necesita activación...")
+                
+                activation_attempts = 3
+                extended_timeout = parameters.router_ready_timeout if parameters.router_ready_timeout > 30 else 60
+                
+                for attempt in range(activation_attempts):
+                    logger.debug(f"🔄 Intento {attempt + 1}/{activation_attempts}: Activando prompt...")
+                    
+                    # Enviar Enter
+                    child.send("\r\n")
+                    
+                    wait_time = extended_timeout if attempt == 0 else 10
+                    logger.debug(f"⏰ Esperando {wait_time}s...")
+                    
+                    # Leer con paciencia
+                    attempt_start = time.time()
+                    attempt_data = ""
+                    
+                    while time.time() - attempt_start < wait_time and current_mode == "unknown":
+                        try:
+                            chunk = child.read_nonblocking(size=2048, timeout=2)
+                            if chunk:
+                                attempt_data += chunk
+                                all_data += chunk
+                                logger.debug(f"📥 Intento {attempt + 1}: {repr(chunk[:100])}")
+                                
+                                # Usar patrones actualizados
+                                patterns = get_patterns(device_name, parameters.device_type, parameters.custom_prompt_patterns)
+                                for pattern, mode in patterns:
+                                    if (re.search(pattern + r"\s*$", chunk, re.MULTILINE) or 
+                                        re.search(pattern + r"\s*$", attempt_data, re.MULTILINE)):
+                                        current_mode = mode
+                                        logger.debug(f"✅ Prompt activado (intento {attempt + 1}): {pattern} -> {mode}")
+                                        break
+                                
+                                if current_mode != "unknown":
+                                    break
+                                    
+                        except pexpect.TIMEOUT:
+                            continue
+                        except Exception as e:
+                            logger.debug(f"Error en intento {attempt + 1}: {e}")
+                            break
+                    
+                    if current_mode != "unknown":
+                        break
+                        
+                    logger.debug(f"❌ Intento {attempt + 1} falló. Datos: {repr(attempt_data[-100:])}")
+
+            # 3. Verificar resultado final
+            if current_mode == "unknown":
+                child.close()
                 return {
                     "success": False,
-                    "outputs": outputs,
-                    "error": f"Error al enviar comando {cmd}: {str(e)}"
+                    "outputs": [],
+                    "error": f"Dispositivo {device_name} no respondió con ningún patrón reconocido. Tipo: {parameters.device_type}. Últimos datos: {repr(all_data[-200:])}"
                 }
+
+            logger.debug(f"✅ Dispositivo {device_name} listo en modo: {current_mode}")
+
+            # 4. Solo verificar conexión
+            if not commands:
+                child.sendline("exit" if parameters.device_type != "vpcs" else "quit")
+                child.close()
+                return {
+                    "success": True,
+                    "output": f"Conexión exitosa con {device_name} (tipo: {parameters.device_type}, modo: {current_mode})",
+                    "message": f"Dispositivo: {device_name}, Tipo: {parameters.device_type}, Modo: {current_mode}"
+                }
+
+            # 5. EJECUTAR COMANDOS CON PATRONES FLEXIBLES
+            outputs = []
             
-            # Leer respuesta con prompt genérico o respaldo
-            try:
-                result = await asyncio.wait_for(
-                    reader.readuntil(b'#'),  # Usar prompt genérico
-                    timeout=1  # Timeout corto
-                )
-                if isinstance(result, str):
-                    logger.debug(f"Respuesta recibida (str): {result[:100]}...")
-                    result_str = result.strip()
-                else:
-                    logger.debug(f"Respuesta recibida (bytes): {result.decode('utf-8', errors='ignore')[:100]}...")
-                    result_str = result.decode('utf-8', errors='ignore').strip()
-            except asyncio.TimeoutError:
-                logger.debug("Timeout en readuntil, intentando leer datos disponibles")
-                result = await asyncio.wait_for(reader.read(8192), timeout=parameters.timeout)
-                if result is None:
-                    logger.debug("No se recibieron datos (None), usando cadena vacía")
-                    result_str = ""
-                elif isinstance(result, str):
-                    logger.debug(f"Respuesta recibida (str): {result[:100]}...")
-                    result_str = result.strip()
-                else:
-                    logger.debug(f"Respuesta recibida (bytes): {result.decode('utf-8', errors='ignore')[:100]}...")
-                    result_str = result.decode('utf-8', errors='ignore').strip()
-            
-            # Remover eco del comando
-            result_str = result_str.replace(cmd, '').strip()
-            
-            outputs.append({
-                "command": cmd,
-                "output": result_str
-            })
-        
-        writer.close()
-        logger.debug("Conexión cerrada")
-        return {
-            "success": True,
-            "outputs": outputs,
-            "error": None,
-            "message": f"Ejecutados {len(outputs)} comandos Telnet en {parameters.ip}:{parameters.port}"
-        }
-        
-    except asyncio.TimeoutError:
-        logger.error(f"Timeout al conectar\nTraceback: {traceback.format_exc()}")
-        return {
-            "success": False,
-            "outputs": [],
-            "error": f"Error en conexión Telnet: Timeout al conectar a {parameters.ip}:{parameters.port}"
-        }
+            # Crear patrones para detectar final de comando
+            patterns = get_patterns(device_name, parameters.device_type, parameters.custom_prompt_patterns)
+            end_patterns = [pattern for pattern, _ in patterns]
+
+            for i, cmd in enumerate(commands):
+                if not cmd.strip():
+                    continue
+
+                logger.debug(f"📤 Comando {i+1}/{len(commands)}: {cmd}")
+                child.sendline(cmd)
+
+                output = ""
+                start = time.time()
+                command_timeout = max(parameters.response_read_timeout, 5)
+                
+                while time.time() - start < command_timeout:
+                    try:
+                        chunk = child.read_nonblocking(size=2048, timeout=2)
+                        if chunk:
+                            output += chunk
+                            
+                            if "--More--" in chunk:
+                                child.send(" ")
+                                continue
+                            
+                            # Buscar prompt de finalización
+                            prompt_found = False
+                            for pattern in end_patterns:
+                                if re.search(pattern + r"\s*$", output, re.MULTILINE):
+                                    prompt_found = True
+                                    break
+                            
+                            if prompt_found:
+                                break
+                                
+                    except pexpect.TIMEOUT:
+                        break
+                    except Exception as e:
+                        logger.debug(f"Error comando: {e}")
+                        break
+
+                # Limpiar salida
+                clean_output = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", output)
+                clean_output = re.sub(r"\x1b]0;[^\x07]*\x07", "", clean_output)
+                
+                lines = [l.strip() for l in clean_output.splitlines() if l.strip()]
+                filtered_lines = []
+                
+                for line in lines:
+                    if (line != cmd.strip() and 
+                        not any(re.match(p, line) for p in end_patterns) and
+                        "--More--" not in line and
+                        len(line) > 1):
+                        filtered_lines.append(line)
+                
+                final_output = "\n".join(filtered_lines).strip()
+                outputs.append({"command": cmd, "output": final_output})
+                
+                if i < len(commands) - 1:
+                    time.sleep(parameters.inter_command_delay)
+
+            # Comando de salida apropiado según el tipo
+            exit_cmd = "quit" if parameters.device_type == "vpcs" else "exit"
+            child.sendline(exit_cmd)
+            child.close()
+
+            return {
+                "success": True,
+                "outputs": outputs,
+                "error": None,
+                "message": f"Ejecutados {len(outputs)} comandos en {device_name} (tipo: {parameters.device_type}, modo: {current_mode})"
+            }
+
+        except Exception as e:
+            logger.error(f"❌ Error: {e}\n{traceback.format_exc()}")
+            if child:
+                child.close()
+            return {"success": False, "outputs": [], "error": str(e)}
+
+    try:
+        return await asyncio.to_thread(run_pexpect)
     except Exception as e:
-        logger.error(f"Error en Telnet: {str(e)}\nTraceback: {traceback.format_exc()}")
-        return {
-            "success": False,
-            "outputs": [],
-            "error": f"Error en conexión/comandos Telnet: {str(e)}"
-        }
+        return {"success": False, "outputs": [], "error": str(e)}
+
+
+
+# --- Helpers ---
+def read_all(child, timeout=1.0):
+    """Lee todo lo disponible sin bloquear."""
+    output = ""
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            chunk = child.read_nonblocking(size=4096, timeout=0.2)
+            if not chunk:
+                break
+            output += chunk
+        except Exception:
+            break
+    return output
+
+
+def clean(text: str) -> str:
+    text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", text)       # ANSI
+    text = re.sub(r"\]\d+;[^\x07]*\x07", "", text)          # ESC]0;R1
+    return text
+
 
 @mcp.tool(title="Listar Laboratorios EVE-NG")
 def list_eve_labs(parameters: EveNG) -> dict:
