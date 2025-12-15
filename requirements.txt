@@ -1,12 +1,12 @@
 # NOTA IMPORTANTE:
-# Si tienes problemas instalando todas las dependencias con requirements.txt (por ejemplo, por bcc o mcp en Windows),
+# Si tienes problemas instalando todas las dependencias con requirements.txt (por ejemplo, por bcc ),
 # instala manualmente estas librerías en tu entorno virtual:
-#   uv pip install paramiko pydantic python-dotenv pexpect
-# Así podrás ejecutar correctamente python server.py en Windows.
+#   uv pip install paramiko pydantic python-dotenv pexpect mcp
+# Así podrás ejecutar correctamente python server.py.
 #
-# El resto de dependencias pueden instalarse normalmente, pero estas son esenciales para que funcione el servidor.
+# 
 #
-# Si trabajas en Linux, puedes instalar todo con requirements.txt.
+#
 #
 # ---
 annotated-types==0.7.0
