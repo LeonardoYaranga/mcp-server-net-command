@@ -1,5 +1,4 @@
 import os
-import telnetlib3
 from mcp.server.fastmcp import FastMCP
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv

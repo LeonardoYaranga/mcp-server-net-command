@@ -34,3 +34,15 @@ Este proyecto permite la automatización y gestión de configuraciones de red a 
    ```bash
    python server.py
    ```
+
+---
+
+## Nota para usuarios de Windows
+
+Si tienes problemas instalando todas las dependencias con `requirements.txt` (por ejemplo, por bcc o mcp), instala manualmente estas librerías en tu entorno virtual:
+
+```bash
+uv pip install paramiko pydantic python-dotenv pexpect mcp
+```
+
+Así podrás ejecutar correctamente `python server.py` en Windows. El resto de dependencias pueden instalarse normalmente o solo en Linux.
