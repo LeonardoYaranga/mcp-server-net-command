@@ -1,4 +1,5 @@
 import os
+import platform
 from mcp.server.fastmcp import FastMCP
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
@@ -6,10 +7,28 @@ import paramiko
 import asyncio
 import logging
 import traceback
-import pexpect
 from typing import List, Optional
 import time
 import re
+
+# Detección automática del sistema operativo para compatibilidad con Telnet
+IS_WINDOWS = platform.system() == "Windows"
+
+if IS_WINDOWS:
+    try:
+        import wexpect as pexpect_module
+        USE_POPEN = False
+        logger.info("✅ Windows detectado: usando wexpect")
+    except ImportError:
+        import pexpect
+        from pexpect.popen_spawn import PopenSpawn
+        pexpect_module = None
+        USE_POPEN = True
+        logger.info("⚠️ Windows detectado: wexpect no instalado, usando pexpect.PopenSpawn (instala wexpect para mejor compatibilidad)")
+else:
+    import pexpect as pexpect_module
+    USE_POPEN = False
+    logger.info("✅ Linux/Unix detectado: usando pexpect")
 
 # Cargar variables de entorno
 load_dotenv()
@@ -136,12 +155,32 @@ async def execute_telnet_command(parameters: TelnetCommandParams) -> dict:
     def run_pexpect():
         child = None
         try:
-            logger.debug(f"Conectando a {ip}:{port}...")
-            child = pexpect.spawn(
-                f"telnet {ip} {port}",
-                encoding="utf-8",
-                timeout=30
-            )
+            logger.debug(f"Conectando a {ip}:{port}... (SO: {'Windows' if IS_WINDOWS else 'Linux'})")
+            
+            # Crear spawn según el sistema operativo
+            if IS_WINDOWS:
+                if USE_POPEN:
+                    # Windows sin wexpect: usar PopenSpawn
+                    child = PopenSpawn(
+                        f"telnet {ip} {port}",
+                        encoding="utf-8",
+                        timeout=30
+                    )
+                else:
+                    # Windows con wexpect
+                    child = pexpect_module.spawn(
+                        f"telnet {ip} {port}",
+                        encoding="utf-8",
+                        timeout=30
+                    )
+            else:
+                # Linux/Unix: usar pexpect normal
+                child = pexpect_module.spawn(
+                    f"telnet {ip} {port}",
+                    encoding="utf-8",
+                    timeout=30
+                )
+            
             child.logfile = open("debug_telnet_pexpect.log", "w")
 
             # 1. Esperar conexión
@@ -235,9 +274,10 @@ async def execute_telnet_command(parameters: TelnetCommandParams) -> dict:
                             child.sendline("no")
                             time.sleep(2)
                             
-                except pexpect.TIMEOUT:
-                    continue
                 except Exception as e:
+                    # Manejar TIMEOUT de forma compatible
+                    if "TIMEOUT" in str(type(e).__name__):
+                        continue
                     logger.debug(f"Error en lectura inicial: {e}")
                     break
 
@@ -281,9 +321,10 @@ async def execute_telnet_command(parameters: TelnetCommandParams) -> dict:
                                 if current_mode != "unknown":
                                     break
                                     
-                        except pexpect.TIMEOUT:
-                            continue
                         except Exception as e:
+                            # Manejar TIMEOUT de forma compatible
+                            if "TIMEOUT" in str(type(e).__name__):
+                                continue
                             logger.debug(f"Error en intento {attempt + 1}: {e}")
                             break
                     
@@ -351,9 +392,10 @@ async def execute_telnet_command(parameters: TelnetCommandParams) -> dict:
                             if prompt_found:
                                 break
                                 
-                    except pexpect.TIMEOUT:
-                        break
                     except Exception as e:
+                        # Manejar TIMEOUT de forma compatible
+                        if "TIMEOUT" in str(type(e).__name__):
+                            break
                         logger.debug(f"Error comando: {e}")
                         break
 
