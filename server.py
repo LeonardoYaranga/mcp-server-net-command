@@ -1,26 +1,29 @@
+
 import os
 import platform
+import logging
+import time
+import re
+import traceback
+import paramiko
+import asyncio
+from typing import List, Optional
 from mcp.server.fastmcp import FastMCP
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
-import paramiko
-import asyncio
-import logging
-import traceback
-from typing import List, Optional
-import time
-import re
+
+# Configurar logging para depuración (debe ir antes de usar logger)
+logging.basicConfig(level=logging.DEBUG)
+logger = logging.getLogger(__name__)
 
 # Detección automática del sistema operativo para compatibilidad con Telnet
 IS_WINDOWS = platform.system() == "Windows"
-
 if IS_WINDOWS:
     try:
         import wexpect as pexpect_module
         USE_POPEN = False
-        logger.info("✅ Windows detectado: usando wexpect")
+        logger.info("✅ Windows detectado: usapndo wexpect")
     except ImportError:
-        import pexpect
         from pexpect.popen_spawn import PopenSpawn
         pexpect_module = None
         USE_POPEN = True
@@ -42,9 +45,7 @@ EVE_WEB_PASSWORD = os.getenv("EVE_WEB_PASSWORD", "eve")
 DEFAULT_EVE_TMP_PATH = "/opt/unetlab/tmp/*/"  # Ruta por defecto para labs activos
 DEFAULT_UNL_LABS_PATH = "/opt/unetlab/labs/"
 
-# Configurar logging para depuración
-logging.basicConfig(level=logging.DEBUG)
-logger = logging.getLogger(__name__)
+
 
 # Modelos Pydantic para parámetros
 class SSHCommandParams(BaseModel):
