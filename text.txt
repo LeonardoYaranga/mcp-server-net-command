@@ -1,3 +1,0 @@
-listar labs de eve-ng
-listar dispositivos de un lab de eve-ng
-enviar comandos de configuracion a cierto dispositivo

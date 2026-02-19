@@ -1,0 +1,55 @@
+Test
+**************************************************************************
+* IOSv is strictly limited to use for evaluation, demonstration and IOS  *
+* education. IOSv is provided as-is and is not supported by Cisco's      *
+* Technical Advisory Center. Any use or disclosure, in whole or in part, *
+* of the IOSv Software or Documentation to any third party for any       *
+* purposes is expressly prohibited except as otherwise authorized by     *
+* Cisco in writing.                                                      *
+**************************************************************************
+R1#terminal length 0
+R1#
+>>> COMANDO 1: configure terminal
+configure terminal
+Enter configuration commands, one per line.  End with CNTL/Z.
+R1(config)#
+>>> COMANDO 2: interface GigabitEthernet0/0
+interface GigabitEthernet0/0
+R1(config-if)#
+>>> COMANDO 3:  ip address 192.168.1.1 255.255.255.0
+ ip address 192.168.1.1 255.255.255.0
+R1(config-if)#
+>>> COMANDO 4:  no shutdown
+ no shutdown
+R1(config-if)#
+>>> COMANDO 5: interface GigabitEthernet0/1
+interface GigabitEthernet0/1
+R1(config-if)#
+>>> COMANDO 6:  ip address 10.0.0.1 255.255.255.252
+ ip address 10.0.0.1 255.255.255.252
+R1(config-if)#
+>>> COMANDO 7:  no shutdown
+ no shutdown
+R1(config-if)#
+>>> COMANDO 8: router ospf 1
+router ospf 1
+R1(config-router)#
+>>> COMANDO 9:  router-id 1.1.1.1
+ router-id 1.1.1.1
+R1(config-router)#
+>>> COMANDO 10:  network 192.168.1.0 0.0.0.255 area 0
+ network 192.168.1.0 0.0.0.255 area 0
+R1(config-router)#
+>>> COMANDO 11:  network 10.0.0.0 0.0.0.3 area 0
+ network 10.0.0.0 0.0.0.3 area 0
+R1(config-router)#
+>>> COMANDO 12: end
+end
+R1#
+>>> COMANDO 13: write memory
+write memory
+Building configuration...
+
+  [OK]
+R1#
+=== SESIÓN SSH COMPLETADA EXITOSAMENTE ===
